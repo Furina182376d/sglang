@@ -65,6 +65,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.kv_adaptive_policy import (
+    RestoreAction,
+    RestoreFeatures,
+    choose_restore,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -1293,6 +1298,24 @@ class PrefillAdder:
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
     @capacity_decision
+    def _should_recompute_host_hit(self, req: Req) -> bool:
+        return (
+            req.host_hit_length > 0
+            and req.host_loaded_length == 0
+            and not req.mamba_host_hit_length
+            and not any(req.window_host_hit_lengths.values())
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.supports_adaptive_policy()
+            and choose_restore(
+                RestoreFeatures(
+                    input_tokens=len(req.full_untruncated_fill_ids),
+                    gpu_prefix_tokens=req.prefix_len,
+                    host_hit_tokens=req.host_hit_length,
+                )
+            )
+            is RestoreAction.RECOMPUTE
+        )
+
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
@@ -1320,12 +1343,15 @@ class PrefillAdder:
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
+            recompute_host_hit = self._should_recompute_host_hit(req)
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
-                window_host_hit_lengths=req.window_host_hit_lengths,
+                host_hit_length=0 if recompute_host_hit else req.host_hit_length,
+                window_host_hit_lengths=(
+                    {} if recompute_host_hit else req.window_host_hit_lengths
+                ),
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
             )
@@ -1362,7 +1388,7 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            if req.needs_host_load_back():
+            if not recompute_host_hit and req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.

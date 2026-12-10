@@ -86,6 +86,11 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.kv_adaptive_policy import (
+    EvictionAction,
+    EvictionFeatures,
+    choose_eviction,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
@@ -1313,11 +1318,56 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
         return result.node_id, result.made_progress
 
-    def _evict_device_leaf(
+    def supports_adaptive_policy(self) -> bool:
+        return (
+            envs.SGLANG_HICACHE_ADAPTIVE_POLICY.get()
+            and self.cache_controller is not None
+            and self.is_write_back
+            and self.tp_world_size == self.pp_size == 1
+            and self.tree_components == (BASE_COMPONENT_TYPE,)
+            and self._tree_core_backend == "python"
+            and self.host_memory_mode == "cache"
+            and not self.enable_storage
+            and self.linker is None
+            and self.buffer_pipeline is None
+            and get_disagg().disaggregation_mode == "null"
+        )
+
+    def _try_adaptive_drop(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
+    ) -> bool:
+        node = self.tree_core.node_by_id(node_id)
+        if (
+            node.evicted
+            or node.children
+            or node.backuped
+            or node.write_back_queued
+            or node.write_through_pending_id is not None
+            or node.load_back_pending_id is not None
+            or self.tree_core.is_root(node_id)
+            or any(data.lock_ref or data.host_lock_ref for data in node.component_data)
+        ):
+            return False
+        action = choose_eviction(EvictionFeatures(candidate_tokens=len(node.key)))
+        return action is EvictionAction.DROP and self._drop_subtree_no_host(
+            node_id, tracker, reason="adaptive_policy"
+        )
+
+    def _evict_device_leaf(
+        self,
+        node_id: NodeId,
+        tracker: dict[ComponentType, int],
+        *,
+        allow_adaptive: bool = True,
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
+        if (
+            allow_adaptive
+            and self.supports_adaptive_policy()
+            and self._try_adaptive_drop(node_id, tracker)
+        ):
+            return None
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
         self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
@@ -1335,14 +1385,18 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
 
     def _drop_subtree_no_host(
-        self, node_id: NodeId, tracker: dict[ComponentType, int]
+        self,
+        node_id: NodeId,
+        tracker: dict[ComponentType, int],
+        *,
+        reason: str = "host_pressure",
     ) -> bool:
-        """Run the write-back drop fallback, consuming its step result."""
+        """Drop a validated subtree, consuming its step result."""
         result = self.tree_core.drop_subtree_no_host(node_id)
         self._apply_eviction_result(result)
         if result.is_dropped:
             self._record_dropped_tokens(
-                result.tracker.get(BASE_COMPONENT_TYPE, 0), reason="host_pressure"
+                result.tracker.get(BASE_COMPONENT_TYPE, 0), reason=reason
             )
         self._accumulate_tracker(tracker, result.tracker)
         return result.is_dropped
@@ -1473,7 +1527,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     if node_id in copied and self.tree_core.is_backuped(node_id):
                         # Land the batch first: a demote frees slots its copies read.
                         demote_queued()
-                    backup_kv = self._evict_device_leaf(node_id, tracker)
+                    backup_kv = self._evict_device_leaf(
+                        node_id, tracker, allow_adaptive=node_id not in copied
+                    )
                     if backup_kv is not None:
                         written = self._execute_and_commit_kv_backup(
                             backup_kv, write_back=True
