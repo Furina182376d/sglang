@@ -618,7 +618,7 @@ struct TensorMatcher {
     m_device->verify(view.device());
     if (m_alignment.has_value()) {
       const auto alignment = *m_alignment;
-      CHECK_HOST(std::bit_cast<uintptr_t>(view.data_ptr()) % alignment == 0)
+      CHECK_HOST(reinterpret_cast<uintptr_t>(view.data_ptr()) % alignment == 0)
           << "Tensor data pointer is not aligned to " << alignment << " bytes";
       if (dim > 0) [[likely]] {
         const auto bytes = static_cast<int64_t>(dtype_bytes(view.dtype()));

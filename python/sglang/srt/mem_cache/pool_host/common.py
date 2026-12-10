@@ -544,6 +544,43 @@ def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     return buffer
 
 
+@lru_cache(maxsize=1)
+def _get_cudart() -> ctypes.CDLL:
+    candidates = [ctypes.util.find_library("cudart"), "libcudart.so.13", "libcudart.so.12", "libcudart.so"]
+    for name in filter(None, candidates):
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        lib.cudaHostAlloc.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_size_t,
+            ctypes.c_uint,
+        ]
+        lib.cudaHostAlloc.restype = ctypes.c_int
+        lib.cudaFreeHost.argtypes = [ctypes.c_void_p]
+        lib.cudaFreeHost.restype = ctypes.c_int
+        return lib
+    raise RuntimeError("Unable to load libcudart for HiCache host allocation")
+
+
+def _cuda_host_alloc_mapped(nbytes: int) -> int:
+    lib = _get_cudart()
+    pointer = ctypes.c_void_p()
+    portable_flag = 0x01
+    mapped_flag = 0x02
+    status = lib.cudaHostAlloc(ctypes.byref(pointer), nbytes, portable_flag | mapped_flag)
+    if status != 0:
+        raise RuntimeError(f"cudaHostAlloc failed (rc={status}) for {nbytes} bytes")
+    return pointer.value
+
+
+def _cuda_host_free(pointer: int) -> None:
+    status = _get_cudart().cudaFreeHost(pointer)
+    if status != 0:
+        logger.warning("cudaFreeHost failed with rc=%d for ptr=%#x", status, pointer)
+
+
 def alloc_with_host_register(
     dims: tuple,
     dtype: torch.dtype,
@@ -561,6 +598,13 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    if pin_memory and not _is_hip and envs.SGLANG_HICACHE_CUDA_PIN_MEMORY.get():
+        assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
+        buffer = alloc_owned_host_tensor(
+            dims=dims, dtype=dtype, alloc=_cuda_host_alloc_mapped, free=_cuda_host_free
+        )
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+        return buffer
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
@@ -579,6 +623,8 @@ def alloc_with_pin_memory(
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
     buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+    if pin_memory:
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
     return buffer
 
 
