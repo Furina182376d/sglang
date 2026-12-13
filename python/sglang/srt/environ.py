@@ -989,6 +989,10 @@ class Envs:
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
     SGLANG_HICACHE_ADAPTIVE_POLICY = EnvBool(False)
+    SGLANG_HICACHE_ADAPTIVE_D2H_SECONDS_PER_TOKEN = EnvFloat(None)
+    SGLANG_HICACHE_ADAPTIVE_H2D_SECONDS_PER_TOKEN = EnvFloat(None)
+    SGLANG_HICACHE_ADAPTIVE_PREFILL_SAVED_SECONDS_PER_TOKEN = EnvFloat(None)
+    SGLANG_HICACHE_ADAPTIVE_REUSE_HORIZON_SECONDS = EnvFloat(30.0)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)

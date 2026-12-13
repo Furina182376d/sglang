@@ -86,6 +86,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.kv_adaptive_features import EvictionObservations
 from sglang.srt.mem_cache.kv_adaptive_policy import (
     EvictionAction,
     EvictionFeatures,
@@ -573,6 +574,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         self._fenced_write_acks: deque[HiCacheAck] = deque()
+        self._eviction_observations = EvictionObservations()
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
@@ -1333,6 +1335,63 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode == "null"
         )
 
+    def _build_eviction_features(
+        self, node_id: NodeId, candidate_tokens: int
+    ) -> EvictionFeatures:
+        """Read pre-backup features without submitting or waiting for any copy."""
+        controller = self.cache_controller
+        host = controller.mem_pool_host
+        if (
+            len(host.entries) != 1
+            or host.anchor_entry.host_pool.shared_allocation_domain is not None
+        ):
+            return EvictionFeatures(candidate_tokens=candidate_tokens)
+        pending_tokens = sum(
+            len(operation.device_indices) for operation in controller.write_queue
+        )
+        pending_tokens += sum(
+            ack.num_tokens
+            for queue in (controller.ack_write_queue, self._fenced_write_acks)
+            for ack in queue
+            if not ack.finish_event.query()
+        )
+        path = []
+        node = self.tree_core.node_by_id(node_id)
+        while node.parent is not None:
+            path.append(node.key)
+            node = node.parent
+        path.reverse()
+
+        def matched_tokens(prompt: RadixKey) -> int:
+            prefix = path[0]
+            if (prompt.cache_salt, prompt.extra_key, prompt.is_bigram) != (
+                prefix.cache_salt, prefix.extra_key, prefix.is_bigram
+            ):
+                return 0
+            offset = 0
+            for part in path[:-1]:
+                if (
+                    offset + len(part) > len(prompt)
+                    or part.match_at(prompt, offset, self.page_size) != len(part)
+                ):
+                    return 0
+                offset += len(part)
+            return path[-1].match_at(prompt, offset, self.page_size)
+
+        features = self._eviction_observations.estimate(
+            now=time.monotonic(),
+            candidate_tokens=candidate_tokens,
+            pending_tokens=pending_tokens,
+            host_free_tokens=host.available_size(),
+            matched_tokens=matched_tokens,
+            horizon_s=envs.SGLANG_HICACHE_ADAPTIVE_REUSE_HORIZON_SECONDS.get(),
+            calibrated_d2h=envs.SGLANG_HICACHE_ADAPTIVE_D2H_SECONDS_PER_TOKEN.get(),
+            calibrated_h2d=envs.SGLANG_HICACHE_ADAPTIVE_H2D_SECONDS_PER_TOKEN.get(),
+            calibrated_prefill=envs.SGLANG_HICACHE_ADAPTIVE_PREFILL_SAVED_SECONDS_PER_TOKEN.get(),
+        )
+        logger.debug("HiCache eviction features: node=%s %s", node_id, features)
+        return features
+
     def _try_adaptive_drop(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> bool:
@@ -1348,7 +1407,7 @@ class UnifiedRadixCache(BasePrefixCache):
             or any(data.lock_ref or data.host_lock_ref for data in node.component_data)
         ):
             return False
-        action = choose_eviction(EvictionFeatures(candidate_tokens=len(node.key)))
+        action = choose_eviction(self._build_eviction_features(node_id, len(node.key)))
         return action is EvictionAction.DROP and self._drop_subtree_no_host(
             node_id, tracker, reason="adaptive_policy"
         )
@@ -1987,6 +2046,19 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        if (
+            is_finished
+            and not req.skip_radix_cache_insert
+            and self.supports_adaptive_policy()
+        ):
+            key = RadixKey.from_req(
+                req,
+                req.origin_input_ids,
+                is_bigram=self.tree_core.is_eagle,
+                limit=min(up_to, max(0, len(req.origin_input_ids) - 1)),
+            ).page_aligned(self.page_size)
+            if len(key):
+                self._eviction_observations.requests.append((time.monotonic(), key))
         last_node = result.last_device_node
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
@@ -2766,13 +2838,16 @@ class UnifiedRadixCache(BasePrefixCache):
         start_owner = self.tree_core.rotation_phase_of(node_id)
         shard_kwargs = {} if start_owner is None else {"start_owner": start_owner}
         # Defer submission so the next flush can merge pending node backups.
-        return self.cache_controller.write(
+        host_indices = self.cache_controller.write(
             device_value,
             node_id=node_id,
             extra_pools=aux_xfers or None,
             flush=False,
             **shard_kwargs,
         )
+        if host_indices is not None and kv_tokens and self.supports_adaptive_policy():
+            self._eviction_observations.backups.append((time.monotonic(), kv_tokens))
+        return host_indices
 
     def _track_write_through_node(
         self,
@@ -5106,6 +5181,18 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
         """Record D->H backup volume and duration for a completed write ack."""
+        observe = self.supports_adaptive_policy() and ack.timing_enabled
+        if self.metrics_collector is None and not observe:
+            return
+        duration_s = (
+            ack.start_event.elapsed_time(ack.finish_event) / 1000.0
+            if ack.timing_enabled
+            else None
+        )
+        if observe and duration_s is not None:
+            self._eviction_observations.observe_transfer(
+                ack.num_tokens, duration_s, h2d=False
+            )
         if self.metrics_collector is None:
             return
         for pool, num_tokens in (ack.num_tokens_by_pool or {}).items():
@@ -5115,9 +5202,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         if ack.num_bytes > 0:
             self.metrics_collector.increment_backup_num_bytes(ack.num_bytes)
-        if ack.timing_enabled:
-            duration_ms = ack.start_event.elapsed_time(ack.finish_event)
-            self.metrics_collector.observe_backup_duration(duration_ms / 1000.0)
+        if duration_s is not None:
+            self.metrics_collector.observe_backup_duration(duration_s)
 
     def loading_check(self, finish_count: Optional[int] = None) -> None:
         """Poll load-back completions."""
@@ -5165,6 +5251,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
                 self.tree_core.finish_load_back(node)
 
+            observe = self.supports_adaptive_policy() and ack.timing_enabled
+            duration_s = (
+                ack.start_event.elapsed_time(ack.finish_event) / 1000.0
+                if ack.timing_enabled and (observe or self.metrics_collector is not None)
+                else None
+            )
+            if observe and duration_s is not None:
+                self._eviction_observations.observe_transfer(
+                    ack.num_tokens, duration_s, h2d=True
+                )
             if self.metrics_collector is not None:
                 for pool, num_tokens in (ack.num_tokens_by_pool or {}).items():
                     if num_tokens > 0:
@@ -5173,11 +5269,8 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                 if ack.num_bytes > 0:
                     self.metrics_collector.increment_load_back_num_bytes(ack.num_bytes)
-                if ack.timing_enabled:
-                    duration_ms = ack.start_event.elapsed_time(ack.finish_event)
-                    self.metrics_collector.observe_load_back_duration(
-                        duration_ms / 1000.0
-                    )
+                if duration_s is not None:
+                    self.metrics_collector.observe_load_back_duration(duration_s)
             finish_count -= 1
 
     def _mamba_host_only_checkpoint(self) -> bool:
