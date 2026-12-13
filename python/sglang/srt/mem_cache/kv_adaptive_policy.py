@@ -18,14 +18,29 @@ class RestoreAction(Enum):
 
 @dataclass(frozen=True, slots=True)
 class EvictionFeatures:
+    """Candidate size and two eviction-time estimates, both in seconds.
+
+    D2H is the exposed critical-path cost over dropping. Future net savings
+    are incremental over dropping within the prediction window, after future
+    H2D but before this backup's D2H. None denotes an unknown estimate.
+    """
+
     candidate_tokens: int
-    expected_reuse_count: float | None = None
     visible_d2h_seconds: float | None = None
-    expected_restore_savings_seconds: float | None = None
+    expected_future_restore_net_savings_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RestoreFeatures:
+    """Prefix shape and two pre-load estimates, both in seconds.
+
+    Host hit tokens are not already on the GPU. Visible H2D counts only time
+    exposed on the target request's critical path, including exposed queueing.
+    Saved prefill is recompute minus restore forward time with the same GPU
+    prefix; it excludes transfer time and may be negative. None denotes an
+    unknown estimate.
+    """
+
     input_tokens: int
     gpu_prefix_tokens: int
     host_hit_tokens: int
