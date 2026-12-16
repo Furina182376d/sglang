@@ -44,6 +44,7 @@ from sglang.srt.arg_groups.kv_shard_hook import (
     KV_SHARD_NATIVE_STORAGE_BACKENDS,
     check_kv_shard_storage,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -220,6 +221,7 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+    observed_start_s: float | None = None
 
 
 @dataclass
@@ -1183,6 +1185,8 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
+    _write_observation_now = staticmethod(time.monotonic)
+
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
             return
@@ -1202,6 +1206,13 @@ class HiCacheController:
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        observed_start_s = (
+            self._write_observation_now()
+            if envs.SGLANG_HICACHE_ADAPTIVE_POLICY.get()
+            and completion.start_event.query()
+            and not completion.finish_event.query()
+            else None
+        )
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
@@ -1217,6 +1228,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                observed_start_s=observed_start_s,
             )
         )
 

@@ -1335,6 +1335,8 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode == "null"
         )
 
+    _eviction_now = staticmethod(time.monotonic)
+
     def _build_eviction_features(
         self, node_id: NodeId, candidate_tokens: int
     ) -> EvictionFeatures:
@@ -1346,15 +1348,15 @@ class UnifiedRadixCache(BasePrefixCache):
             or host.anchor_entry.host_pool.shared_allocation_domain is not None
         ):
             return EvictionFeatures(candidate_tokens=candidate_tokens)
-        pending_tokens = sum(
+        queued_tokens = sum(
             len(operation.device_indices) for operation in controller.write_queue
         )
-        pending_tokens += sum(
-            ack.num_tokens
-            for queue in (controller.ack_write_queue, self._fenced_write_acks)
+        inflight = [
+            (ack.num_tokens, ack.observed_start_s)
+            for queue in (self._fenced_write_acks, controller.ack_write_queue)
             for ack in queue
             if not ack.finish_event.query()
-        )
+        ]
         path = []
         node = self.tree_core.node_by_id(node_id)
         while node.parent is not None:
@@ -1379,9 +1381,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return path[-1].match_at(prompt, offset, self.page_size)
 
         features = self._eviction_observations.estimate(
-            now=time.monotonic(),
+            now=self._eviction_now(),
             candidate_tokens=candidate_tokens,
-            pending_tokens=pending_tokens,
+            queued_tokens=queued_tokens,
+            inflight=inflight,
+            blocking_write_back=(
+                not self._can_fence_write_back_on_streams()
+                and not self.ongoing_write_through
+            ),
             host_free_tokens=host.available_size(),
             matched_tokens=matched_tokens,
             horizon_s=envs.SGLANG_HICACHE_ADAPTIVE_REUSE_HORIZON_SECONDS.get(),
@@ -2058,7 +2065,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 limit=min(up_to, max(0, len(req.origin_input_ids) - 1)),
             ).page_aligned(self.page_size)
             if len(key):
-                self._eviction_observations.requests.append((time.monotonic(), key))
+                self._eviction_observations.requests.append((self._eviction_now(), key))
         last_node = result.last_device_node
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
@@ -2846,7 +2853,7 @@ class UnifiedRadixCache(BasePrefixCache):
             **shard_kwargs,
         )
         if host_indices is not None and kv_tokens and self.supports_adaptive_policy():
-            self._eviction_observations.backups.append((time.monotonic(), kv_tokens))
+            self._eviction_observations.backups.append((self._eviction_now(), kv_tokens))
         return host_indices
 
     def _track_write_through_node(
