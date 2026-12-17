@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import isfinite
 
 
 class EvictionAction(Enum):
@@ -50,6 +51,18 @@ class RestoreFeatures:
 
 def choose_eviction(features: EvictionFeatures) -> EvictionAction:
     """Choose for an unbacked, safely droppable FULL leaf under write-back."""
+    cost = features.visible_d2h_seconds
+    savings = features.expected_future_restore_net_savings_seconds
+    if (
+        features.candidate_tokens > 0
+        and cost is not None
+        and savings is not None
+        and isfinite(cost)
+        and isfinite(savings)
+        and cost > 0
+        and cost - savings > 0.002
+    ):
+        return EvictionAction.DROP
     return EvictionAction.NATIVE
 
 
